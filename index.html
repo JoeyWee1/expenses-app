@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Expenses</title>
+  <meta name="theme-color" content="#257de0">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icons/icon-192.png">
+  <link rel="stylesheet" href="styles.css">
+  <script src="vendor/chart.umd.min.js" defer></script>
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <header>
+    <div class="brand">Expenses</div>
+    <nav>
+      <button data-tab="dashboard">Overview</button>
+      <button data-tab="accounts">Accounts</button>
+      <button data-tab="investments">Investments</button>
+      <button data-tab="settings">Settings</button>
+    </nav>
+    <span id="status" class="status" role="status" aria-live="polite"></span>
+  </header>
+  <main id="main"></main>
+  <button class="fab" data-action="addTxn" aria-label="Add transaction" title="Add transaction">+</button>
+  <dialog id="dialog"></dialog>
+  <div id="toasts" aria-live="polite"></div>
+</body>
+</html>
