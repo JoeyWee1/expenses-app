@@ -9,7 +9,8 @@ This repo holds code only, never data, so it can be public (needed for free GitH
 
 ## Features
 
-- Accounts in any currency: cash, bank, or savings (savings remind you monthly to check the real balance)
+- Accounts in any currency: cash, bank, savings, or pension (savings remind you monthly to check the real balance)
+- Pensions count toward net worth but are shown apart from cash, so your spendable total stays honest. Update the value from your statement with **Update value**; you get a reminder on the 1st of each month
 - Transactions with amount, date, type and note; transfers between accounts, across currencies too
 - Stocks and ETFs tracked against what you paid, with daily prices; bonds with coupon and maturity
 - Net worth in USD, GBP and MYR; charts of net worth, account balances, monthly income vs spending, and spending by type

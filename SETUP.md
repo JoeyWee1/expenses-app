@@ -34,7 +34,7 @@ Open https://joeywee1.github.io/expenses-app/ in Chrome → ⋮ menu → **Add t
 - Optional fallback: get a free key at https://www.alphavantage.co/support/#api-key and add it
   in **expenses-data → Settings → Secrets and variables → Actions → New repository secret**,
   name `ALPHAVANTAGE_API_KEY`.
-- The savings reminder opens an issue in expenses-data on the 1st of each month. GitHub emails
+- The savings and pension reminders open issues in expenses-data on the 1st of each month. GitHub emails
   you about it as long as you're watching the repo (you are by default as the owner).
 
 Tickers use Yahoo format: `AAPL`, `VUSA.L` (London), `1155.KL` (Bursa Malaysia).
