@@ -3,10 +3,13 @@
 // The same file lives at expenses-app/core.js and expenses-data/tools/core.mjs.
 // If you change one, copy it over the other.
 
-export const KINDS = ['cash', 'bank', 'savings'];
+export const KINDS = ['cash', 'bank', 'savings', 'pension'];
+// Pension money counts toward net worth but not toward cash you can spend.
+export const LOCKED_KINDS = ['pension'];
 export const HOLDING_KINDS = ['stock', 'etf', 'bond'];
 export const DISPLAY_CURRENCIES = ['USD', 'GBP', 'MYR'];
 export const SAVINGS_CHECK_DAYS = 30;
+export const PENSION_CHECK_DAYS = 25; // the reminder runs on the 1st, so anything not updated last month is due
 
 // ---------- small helpers ----------
 
@@ -59,7 +62,7 @@ function cleanText(s, max = 200) {
 
 // ---------- state <-> files ----------
 // Files in the data repo:
-//   accounts.json              [{id, name, currency, kind, opened, archived, last_checked}]
+//   accounts.json              [{id, name, currency, kind, opened, archived, last_checked}]  kind: cash|bank|savings|pension
 //   transactions/<acctId>.json [{id, date, amount, type, note, transfer, voided, created}]
 //   investments.json           {holdings: [{id, kind, symbol, name, currency, units, buy_price, buy_date, ...}]}
 //   prices.json                {updated, fx: {base:'USD', date, rates:{USD:1, GBP:.., MYR:..}}, quotes:{SYM:{price,currency,date}}}
@@ -202,13 +205,15 @@ export function holdingValue(h, prices) {
 }
 
 export function netWorth(s, ccy) {
-  const res = { currency: ccy, cash: 0, investments: 0, total: 0, missingFx: new Set(), accounts: [], holdings: [] };
+  // cash = money you can spend; pension = locked away until retirement. Both count in total.
+  const res = { currency: ccy, cash: 0, investments: 0, pension: 0, total: 0, missingFx: new Set(), accounts: [], holdings: [] };
   for (const a of s.accounts) {
     if (a.archived) continue;
     const b = balance(s, a.id);
     const c = convert(b, a.currency, ccy, s.prices);
-    if (c == null) res.missingFx.add(a.currency); else res.cash += c;
-    res.accounts.push({ id: a.id, name: a.name, currency: a.currency, balance: b, converted: c });
+    const bucket = LOCKED_KINDS.includes(a.kind) ? 'pension' : 'cash';
+    if (c == null) res.missingFx.add(a.currency); else res[bucket] += c;
+    res.accounts.push({ id: a.id, name: a.name, kind: a.kind, currency: a.currency, balance: b, converted: c });
   }
   for (const h of s.investments.holdings) {
     if (!h.units) continue;
@@ -219,14 +224,24 @@ export function netWorth(s, ccy) {
   }
   res.cash = round2(res.cash);
   res.investments = round2(res.investments);
-  res.total = round2(res.cash + res.investments);
+  res.pension = round2(res.pension);
+  res.total = round2(res.cash + res.investments + res.pension);
   res.missingFx = [...res.missingFx];
   return res;
 }
 
-export function savingsDue(s, on = today(), days = SAVINGS_CHECK_DAYS) {
+// Accounts of one kind whose balance has not been checked/updated within `days`.
+export function checksDue(s, kind, on = today(), days = SAVINGS_CHECK_DAYS) {
   const limit = new Date(Date.parse(on) - days * 86400000).toISOString().slice(0, 10);
-  return s.accounts.filter((a) => a.kind === 'savings' && !a.archived && (!a.last_checked || a.last_checked <= limit));
+  return s.accounts.filter((a) => a.kind === kind && !a.archived && (!a.last_checked || a.last_checked <= limit));
+}
+
+export function savingsDue(s, on = today(), days = SAVINGS_CHECK_DAYS) {
+  return checksDue(s, 'savings', on, days);
+}
+
+export function pensionDue(s, on = today(), days = PENSION_CHECK_DAYS) {
+  return checksDue(s, 'pension', on, days);
 }
 
 // Month keys "YYYY-MM" for the last n months ending with the month of `end`.
@@ -316,7 +331,7 @@ export function applyOp(s, o) {
       const kind = String(o.kind || 'bank').toLowerCase();
       if (!KINDS.includes(kind)) fail(`kind must be one of ${KINDS.join(', ')}`);
       const date = checkDate(o.date || today());
-      s.accounts.push({ id: o.id, name, currency: checkCurrency(o.currency), kind, opened: date, archived: false, last_checked: kind === 'savings' ? date : null });
+      s.accounts.push({ id: o.id, name, currency: checkCurrency(o.currency), kind, opened: date, archived: false, last_checked: kind === 'savings' || kind === 'pension' ? date : null });
       s.txns[o.id] = s.txns[o.id] || [];
       const opening = checkNumber(o.opening ?? 0, 'opening balance');
       if (opening) pushTxn(s, o.id, { id: `${o.id}-open`, date, amount: round2(opening), type: 'opening', note: 'Opening balance', created });

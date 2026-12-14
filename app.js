@@ -154,15 +154,17 @@ function renderDashboard(main) {
   const totals = core.DISPLAY_CURRENCIES.map((c) => core.netWorth(state, c));
   const cur = totals.find((t) => t.currency === ccy);
   const due = core.savingsDue(state);
+  const pensionDue = core.pensionDue(state);
   const month = core.today().slice(0, 7);
   const byType = core.spendingByType(state, ccy, month);
   const recent = state.accounts.flatMap((a) => core.liveTxns(state, a.id).map((t) => ({ ...t, acct: a }))).sort((x, y) => y.date.localeCompare(x.date) || (y.created || '').localeCompare(x.created || '')).slice(0, 8);
 
   main.innerHTML = `
     ${due.length ? `<section class="card banner"><b>Monthly savings check:</b> ${due.map((a) => `<button class="link" data-action="setBalance" data-id="${a.id}">${esc(a.name)}</button>`).join(', ')} ${due.length === 1 ? 'has' : 'have'} not been checked for 30+ days.</section>` : ''}
+    ${pensionDue.length ? `<section class="card banner"><b>Monthly pension update:</b> enter the current value of ${pensionDue.map((a) => `<button class="link" data-action="setBalance" data-id="${a.id}">${esc(a.name)}</button>`).join(', ')}.</section>` : ''}
     ${cur.missingFx.length ? `<section class="card banner warn">No exchange rate yet for ${cur.missingFx.join(', ')}, so those balances are left out of totals. Run the "Daily prices" Action once to fetch rates.</section>` : ''}
     <section class="tiles">
-      ${totals.map((t) => `<div class="tile ${t.currency === ccy ? 'sel' : ''}"><div class="label">Net worth · ${t.currency}</div><div class="hero">${money(t.total, t.currency)}</div><div class="sub">Cash ${money(t.cash, t.currency)} · Investments ${money(t.investments, t.currency)}</div></div>`).join('')}
+      ${totals.map((t) => `<div class="tile ${t.currency === ccy ? 'sel' : ''}"><div class="label">Net worth · ${t.currency}</div><div class="hero">${money(t.total, t.currency)}</div><div class="sub">Cash ${money(t.cash, t.currency)} · Investments ${money(t.investments, t.currency)}${t.pension ? ` · Pension ${money(t.pension, t.currency)}` : ''}</div></div>`).join('')}
     </section>
     <div class="row between"><h2>Trends</h2>${ccyToggle()}</div>
     <section class="grid">
@@ -205,7 +207,7 @@ function txnTable(list, showAccount) {
 
 function renderAccounts(main) {
   const ccy = settings.ccy;
-  const groups = { bank: 'Bank', savings: 'Savings', cash: 'Cash' };
+  const groups = { bank: 'Bank', savings: 'Savings', cash: 'Cash', pension: 'Pension (locked, not counted as cash)' };
   const active = state.accounts.filter((a) => !a.archived);
   const archived = state.accounts.filter((a) => a.archived);
   main.innerHTML = `
@@ -217,11 +219,11 @@ function renderAccounts(main) {
       return `<h3>${label}</h3><section class="acct-list">${list.map((a) => {
         const b = core.balance(state, a.id);
         const conv = a.currency === ccy ? null : core.convert(b, a.currency, ccy, state.prices);
-        const due = core.savingsDue(state).includes(a);
+        const due = core.savingsDue(state).includes(a) || core.pensionDue(state).includes(a);
         return `<button class="card acct" data-action="openAccount" data-id="${a.id}">
           <div class="row between"><span class="name">${esc(a.name)}</span><span class="badge">${a.currency}</span></div>
           <div class="hero">${money(b, a.currency)}</div>
-          <div class="muted small">${conv != null ? `≈ ${money(conv, ccy)}` : '&nbsp;'}${due ? ' · <span class="due">check due</span>' : ''}</div>
+          <div class="muted small">${conv != null ? `≈ ${money(conv, ccy)}` : '&nbsp;'}${due ? ` · <span class="due">${a.kind === 'pension' ? 'update due' : 'check due'}</span>` : ''}</div>
         </button>`;
       }).join('')}</section>`;
     }).join('')}
@@ -235,12 +237,12 @@ function renderAccount(main) {
   const months = core.lastMonths(12);
   main.innerHTML = `
     <button class="link" data-action="back">← Accounts</button>
-    <div class="row between"><div><h2>${esc(a.name)}</h2><div class="muted">${a.kind} · ${a.currency}${a.kind === 'savings' ? ` · last checked ${esc(a.last_checked || 'never')}` : ''}</div></div>
+    <div class="row between"><div><h2>${esc(a.name)}</h2><div class="muted">${a.kind} · ${a.currency}${a.kind === 'savings' ? ` · last checked ${esc(a.last_checked || 'never')}` : ''}${a.kind === 'pension' ? ` · value last updated ${esc(a.last_checked || 'never')}` : ''}</div></div>
       <div class="hero">${money(core.balance(state, a.id), a.currency)}</div></div>
     <div class="row wrap">
-      <button class="primary" data-action="addTxn" data-id="${a.id}">Add transaction</button>
+      <button ${a.kind === 'pension' ? '' : 'class="primary" '}data-action="addTxn" data-id="${a.id}">Add transaction</button>
       <button data-action="transfer" data-id="${a.id}">Transfer</button>
-      <button data-action="setBalance" data-id="${a.id}">Update balance</button>
+      <button ${a.kind === 'pension' ? 'class="primary" ' : ''}data-action="setBalance" data-id="${a.id}">${a.kind === 'pension' ? 'Update value' : 'Update balance'}</button>
       <button data-action="editAccount" data-id="${a.id}">Edit</button>
     </div>
     <section class="card"><h3>Balance, month end</h3><div class="chart"><canvas id="c-acct"></canvas></div></section>
@@ -402,7 +404,7 @@ const forms = {
   addAccount() {
     openForm('New account', [
       { name: 'name', label: 'Name', required: true, placeholder: 'e.g. HSBC Current' },
-      { name: 'kind', label: 'Type', type: 'select', options: [['bank', 'Bank'], ['savings', 'Savings (monthly check reminder)'], ['cash', 'Cash']], value: 'bank' },
+      { name: 'kind', label: 'Type', type: 'select', options: [['bank', 'Bank'], ['savings', 'Savings (monthly check reminder)'], ['cash', 'Cash'], ['pension', 'Pension (counts in net worth, not cash; monthly update reminder)']], value: 'bank' },
       { name: 'currency', label: 'Currency', required: true, value: settings.ccy, list: ['GBP', 'USD', 'MYR', 'EUR', 'SGD'], hint: '3-letter code' },
       { name: 'opening', label: 'Current balance', type: 'number', value: 0 },
       { name: 'date', label: 'As of', type: 'date', value: core.today() },
@@ -412,7 +414,7 @@ const forms = {
     const a = state.accounts.find((x) => x.id === id);
     openForm(`Edit ${a.name}`, [
       { name: 'name', label: 'Name', value: a.name, required: true },
-      { name: 'kind', label: 'Type', type: 'select', options: [['bank', 'Bank'], ['savings', 'Savings'], ['cash', 'Cash']], value: a.kind },
+      { name: 'kind', label: 'Type', type: 'select', options: [['bank', 'Bank'], ['savings', 'Savings'], ['cash', 'Cash'], ['pension', 'Pension']], value: a.kind },
       { name: 'archived', label: 'Status', type: 'select', options: [['', 'Active'], ['1', 'Archived (hidden, kept in history)']], value: a.archived ? '1' : '' },
     ], (v) => act(core.makeOp('updateAccount', { account: id, name: v.name, kind: v.kind, archived: !!v.archived })));
   },
@@ -457,9 +459,10 @@ const forms = {
   },
   setBalance(id) {
     const a = state.accounts.find((x) => x.id === id);
-    openForm(`Update balance: ${a.name}`, [
-      { name: 'balance', label: `Actual balance now (${a.currency})`, type: 'number', required: true, value: core.balance(state, a.id), hint: 'The difference is recorded as an adjustment, and the account is marked as checked.' },
-      { name: 'date', label: 'Date', type: 'date', value: core.today() },
+    const pension = a.kind === 'pension';
+    openForm(`${pension ? 'Update value' : 'Update balance'}: ${a.name}`, [
+      { name: 'balance', label: pension ? `Current value (${a.currency})` : `Actual balance now (${a.currency})`, type: 'number', required: true, value: core.balance(state, a.id), hint: pension ? 'Take this from your latest statement or the provider\'s website. The change is recorded as an adjustment (growth or fees), not income.' : 'The difference is recorded as an adjustment, and the account is marked as checked.' },
+      { name: 'date', label: pension ? 'Value as of' : 'Date', type: 'date', value: core.today() },
     ], (v) => act(core.makeOp('setBalance', { account: id, ...v })));
   },
   addHolding() {
