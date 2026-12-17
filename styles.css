@@ -97,3 +97,25 @@ dialog::backdrop { background: rgba(0,0,0,.45); }
 #toasts { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); display: flex; flex-direction: column; gap: 8px; z-index: 20; }
 .toast { background: var(--text); color: var(--surface); padding: 10px 16px; border-radius: 8px; font-size: .9rem; max-width: 90vw; }
 .toast.err { background: var(--neg); color: #fff; }
+.chip { min-height: 32px; padding: 4px 12px; border-radius: 999px; font-size: .85rem; }
+.chip.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+.chip.ghost { border-style: dashed; color: var(--text-secondary); }
+.chip:disabled { opacity: .8; cursor: default; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+.field { display: flex; flex-direction: column; gap: 6px; }
+.flabel { font-size: .85rem; color: var(--text-secondary); }
+.form .row.two > label { flex: 1; }
+.grow { flex: 1; min-width: 0; }
+.form .amt { width: 96px; }
+.item-row { border: 1px solid var(--border); border-radius: 8px; padding: 8px; }
+.bill-form input:not([type=date]), .bill-form select { min-width: 0; }
+dialog { width: min(560px, 96vw); }
+.reminder { font: inherit; font-size: 14px; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 10px; width: 100%; resize: vertical; }
+.wrap0 { flex-wrap: wrap; }
+.person .name { font-weight: 600; }
+.person { margin: 0; }
+details.bill { border-bottom: 1px solid var(--border); padding: 8px 0; }
+details.bill:last-child { border-bottom: 0; }
+details.bill summary { cursor: pointer; }
+details.bill .date { color: var(--text-secondary); }
+h4 { margin: 12px 0 4px; font-size: .9rem; }

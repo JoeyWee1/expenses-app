@@ -1,5 +1,5 @@
 // Caches the app itself so it opens offline. Data always comes from GitHub (never cached here).
-const CACHE = 'expenses-v1';
+const CACHE = 'expenses-v2';
 const SHELL = ['./', 'index.html', 'styles.css', 'app.js', 'core.js', 'github.js', 'vendor/chart.umd.min.js', 'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-192.png'];
 
 self.addEventListener('install', (e) => {
