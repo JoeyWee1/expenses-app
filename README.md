@@ -10,6 +10,7 @@ This repo holds code only, never data, so it can be public (needed for free GitH
 ## Features
 
 - Accounts in any currency: cash, bank, savings, or pension (savings remind you monthly to check the real balance)
+- Split a bill: itemise it, tap who had each item (or several people to share one), and service charge, tax, tips and discounts are shared in proportion to what each person had. Your share counts as spending, the rest as money lent. Add earlier debts for money people owed you before you started, record payments back, and send each person an itemised reminder (WhatsApp, share or copy). The Overview nags you when money has been owed for 3+ days
 - Pensions count toward net worth but are shown apart from cash, so your spendable total stays honest. Update the value from your statement with **Update value**; you get a reminder on the 1st of each month
 - Transactions with amount, date, type and note; transfers between accounts, across currencies too
 - Stocks and ETFs tracked against what you paid, with daily prices; bonds with coupon and maturity

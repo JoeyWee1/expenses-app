@@ -10,6 +10,10 @@ export const HOLDING_KINDS = ['stock', 'etf', 'bond'];
 export const DISPLAY_CURRENCIES = ['USD', 'GBP', 'MYR'];
 export const SAVINGS_CHECK_DAYS = 30;
 export const PENSION_CHECK_DAYS = 25; // the reminder runs on the 1st, so anything not updated last month is due
+// Bill splitting: remind about money owed once it is this many days old, then again every REMIND_EVERY_DAYS.
+export const OWED_REMIND_DAYS = 3;
+export const OWED_REMIND_EVERY_DAYS = 7;
+export const ME = 'me';
 
 // ---------- small helpers ----------
 
@@ -67,6 +71,7 @@ function cleanText(s, max = 200) {
 //   investments.json           {holdings: [{id, kind, symbol, name, currency, units, buy_price, buy_date, ...}]}
 //   prices.json                {updated, fx: {base:'USD', date, rates:{USD:1, GBP:.., MYR:..}}, quotes:{SYM:{price,currency,date}}}
 //   history.json               [{date, USD, GBP, MYR}]  (daily net worth snapshots, written by the Action)
+//   splits.json                {people, bills, owed, payments}  money other people owe you (see "bill splitting")
 
 export function emptyState() {
   return {
@@ -75,7 +80,12 @@ export function emptyState() {
     investments: { holdings: [] },
     prices: { updated: null, fx: { base: 'USD', date: null, rates: { USD: 1 } }, quotes: {} },
     history: [],
+    splits: emptySplits(),
   };
+}
+
+export function emptySplits() {
+  return { people: [], bills: [], owed: [], payments: [] };
 }
 
 export function stateFromFiles(files) {
@@ -92,6 +102,7 @@ export function stateFromFiles(files) {
   s.prices.fx.rates = Object.assign({ USD: 1 }, s.prices.fx.rates);
   s.prices.quotes = s.prices.quotes || {};
   s.history = j('history.json', []);
+  s.splits = Object.assign(emptySplits(), j('splits.json', {}));
   for (const p of Object.keys(files)) {
     const m = p.match(/^transactions\/(.+)\.json$/);
     if (m) s.txns[m[1]] = j(p, []);
@@ -112,6 +123,8 @@ export function filesFromState(s, { includePrices = false } = {}) {
     const sorted = [...list].sort((a, b) => (a.date === b.date ? (a.created || '').localeCompare(b.created || '') : a.date.localeCompare(b.date)));
     out[`transactions/${id}.json`] = stringify(sorted);
   }
+  const sp = s.splits || emptySplits();
+  if (sp.people.length || sp.bills.length || sp.owed.length || sp.payments.length) out['splits.json'] = stringify(sp);
   if (includePrices) {
     out['prices.json'] = stringify(s.prices);
     out['history.json'] = stringify(s.history);
@@ -255,7 +268,9 @@ export function lastMonths(n, end = today()) {
   return out;
 }
 
-const FLOW_EXCLUDE = new Set(['transfer', 'opening', 'adjustment', 'investment']);
+// "lent" = the part of a bill you paid for other people, "repaid" = them paying you back.
+// Neither is your own spending or income.
+export const FLOW_EXCLUDE = new Set(['transfer', 'opening', 'adjustment', 'investment', 'lent', 'repaid']);
 
 // Income and spending per month, converted at today's rate. Transfers, opening balances
 // and balance checks are not counted as income or spending.
@@ -303,6 +318,186 @@ export function balanceSeries(s, ccy, months = 12) {
       return { month: k, value: v == null ? null : round2(v) };
     }),
   }));
+}
+
+// ---------- bill splitting ----------
+// A bill is a list of items, each assigned to one or more people ("me" for your own share).
+// Extras (service charge, tax, tip, discount) are shared in proportion to each person's items.
+// Earlier debts ("owed" entries) cover money people owed you before these records started.
+// Payments people make are matched to their oldest debts first.
+
+const sameName = (a, b) => a.trim().toLowerCase() === b.trim().toLowerCase();
+const isMe = (ref) => ['me', 'i', 'myself', 'self'].includes(String(ref || '').trim().toLowerCase());
+
+export function findPerson(s, ref) {
+  if (!ref) fail('person is required');
+  const people = s.splits.people;
+  const p = people.find((x) => x.id === ref) || people.find((x) => sameName(x.name, String(ref)));
+  if (!p) fail(`no person named "${ref}". People: ${people.map((x) => x.name).join(', ') || '(none)'}`);
+  return p;
+}
+
+// Find a person by exact name, or add them. `id` must be deterministic so ops can be replayed.
+function personFor(s, ref, id) {
+  if (isMe(ref)) return ME;
+  const people = s.splits.people;
+  const hit = people.find((x) => x.id === ref) || people.find((x) => sameName(x.name, String(ref)));
+  if (hit) return hit.id;
+  const name = cleanText(ref, 60);
+  if (!name) fail('every item needs at least one person');
+  people.push({ id, name, last_reminded: null });
+  return id;
+}
+
+export const personName = (s, id) => (id === ME ? 'Me' : s.splits.people.find((p) => p.id === id)?.name || '?');
+
+// Spread `total` over weights so the rounded parts add up to exactly `total`.
+function shareOut(total, weights) {
+  const keys = Object.keys(weights);
+  const sumW = keys.reduce((t, k) => t + weights[k], 0);
+  const cents = Math.round(total * 100);
+  if (!sumW) return Object.fromEntries(keys.map((k) => [k, 0]));
+  const exact = keys.map((k) => ({ k, v: (weights[k] / sumW) * cents }));
+  const out = Object.fromEntries(exact.map((e) => [e.k, Math.floor(e.v)]));
+  let left = cents - exact.reduce((t, e) => t + Math.floor(e.v), 0);
+  for (const e of [...exact].sort((a, b) => (b.v - Math.floor(b.v)) - (a.v - Math.floor(a.v)))) {
+    if (left <= 0) break;
+    out[e.k] += 1; left -= 1;
+  }
+  return Object.fromEntries(keys.map((k) => [k, out[k] / 100]));
+}
+
+// Works out a bill. Percentage extras apply to the running total (subtotal plus the extras
+// above them), which is how receipts usually stack service charge and then tax.
+export function splitBill(bill) {
+  const raw = {};
+  const lines = {}; // who -> [{name, amount}]
+  let subtotal = 0;
+  for (const it of bill.items) {
+    subtotal += it.amount;
+    const n = it.who.length;
+    for (const w of it.who) {
+      raw[w] = (raw[w] || 0) + it.amount / n;
+      (lines[w] = lines[w] || []).push({ name: it.name, amount: round2(it.amount / n), of: n > 1 ? it.amount : null, split: n });
+    }
+  }
+  subtotal = round2(subtotal);
+  let running = subtotal;
+  const extras = (bill.extras || []).map((x) => {
+    const amount = round2(x.percent != null ? running * x.percent / 100 : x.amount);
+    running = round2(running + amount);
+    return { name: x.name, percent: x.percent ?? null, amount };
+  });
+  const total = running;
+  const itemShares = shareOut(subtotal, raw);
+  const totals = shareOut(total, raw);
+  const shares = Object.keys(raw).map((who) => ({
+    who, items: itemShares[who], extras: round2(totals[who] - itemShares[who]), total: totals[who], lines: lines[who],
+  }));
+  return { subtotal, extras, total, shares };
+}
+
+// Everything each person owes you, per currency, with payments matched oldest-first.
+export function owedSummary(s) {
+  const sp = s.splits;
+  const out = [];
+  for (const p of sp.people) {
+    const debts = [];
+    for (const b of sp.bills) {
+      if (b.voided) continue;
+      const sh = b.shares.find((x) => x.who === p.id);
+      if (sh && sh.total) debts.push({ kind: 'bill', ref: b.id, date: b.date, currency: b.currency, label: b.title, amount: sh.total, share: sh, bill: b });
+    }
+    for (const o of sp.owed) if (!o.voided && o.person === p.id) debts.push({ kind: 'owed', ref: o.id, date: o.date, currency: o.currency, label: o.note || 'Owed from before', amount: o.amount });
+    const pays = sp.payments.filter((x) => !x.voided && x.person === p.id);
+    const byCcy = {};
+    const ccys = new Set([...debts.map((d) => d.currency), ...pays.map((x) => x.currency)]);
+    for (const c of ccys) {
+      const ds = debts.filter((d) => d.currency === c).sort((a, b) => a.date.localeCompare(b.date));
+      const ps = pays.filter((x) => x.currency === c).sort((a, b) => a.date.localeCompare(b.date));
+      let paid = round2(ps.reduce((t, x) => t + x.amount, 0));
+      let pool = paid;
+      const items = ds.map((d) => {
+        const used = Math.min(pool, d.amount);
+        pool = round2(pool - used);
+        return { ...d, remaining: round2(d.amount - used) };
+      });
+      const owed = round2(ds.reduce((t, d) => t + d.amount, 0));
+      const open = items.filter((d) => d.remaining > 0.004);
+      byCcy[c] = { currency: c, owed, paid, outstanding: round2(owed - paid), oldest: open[0]?.date || null, items, payments: ps };
+    }
+    out.push({ person: p, byCcy, outstanding: Object.values(byCcy).filter((x) => Math.abs(x.outstanding) > 0.004) });
+  }
+  return out.sort((a, b) => b.outstanding.length - a.outstanding.length || a.person.name.localeCompare(b.person.name));
+}
+
+const daysBetween = (a, b) => Math.round((Date.parse(b) - Date.parse(a)) / 86400000);
+
+// People who owe you money that is at least OWED_REMIND_DAYS old and who have not been
+// reminded in the last OWED_REMIND_EVERY_DAYS.
+export function owedDue(s, on = today()) {
+  return owedSummary(s).filter((r) => {
+    const open = r.outstanding.filter((x) => x.outstanding > 0.004 && x.oldest && daysBetween(x.oldest, on) >= OWED_REMIND_DAYS);
+    if (!open.length) return false;
+    return !r.person.last_reminded || daysBetween(r.person.last_reminded, on) >= OWED_REMIND_EVERY_DAYS;
+  });
+}
+
+const fmtMoney = (v, c) => `${c} ${Number(v).toFixed(2)}`;
+
+// A ready-to-send message listing what one person still owes, item by item.
+export function reminderText(s, personRef) {
+  const p = findPerson(s, personRef);
+  const r = owedSummary(s).find((x) => x.person.id === p.id);
+  const open = r.outstanding.filter((x) => x.outstanding > 0.004);
+  if (!open.length) return `${p.name} doesn't owe you anything.`;
+  const lines = [`Hi ${p.name}, a quick reminder of what's still outstanding:`];
+  for (const c of open) {
+    lines.push('');
+    for (const d of c.items.filter((x) => x.remaining > 0.004)) {
+      const part = d.remaining < d.amount - 0.004 ? ` (${fmtMoney(d.remaining, c.currency)} left of ${fmtMoney(d.amount, c.currency)})` : '';
+      lines.push(`• ${d.date} ${d.label}: ${fmtMoney(d.amount, c.currency)}${part}`);
+      if (d.share) {
+        for (const l of d.share.lines) lines.push(`    ${l.name}${l.split > 1 ? ` (1/${l.split} of ${Number(l.of).toFixed(2)})` : ''}: ${l.amount.toFixed(2)}`);
+        if (d.share.extras) lines.push(`    Your share of ${d.bill.extras.map((x) => x.name).join(', ')}: ${d.share.extras.toFixed(2)}`);
+      }
+    }
+    if (c.paid) lines.push(`Already paid: ${fmtMoney(c.paid, c.currency)}`);
+    lines.push(`Total outstanding: ${fmtMoney(c.outstanding, c.currency)}`);
+  }
+  lines.push('', 'Thanks!');
+  return lines.join('\n');
+}
+
+// Parses the CLI shorthand: "Pasta=24.90@Ali; Pizza=30@Ali+Me" and "Service charge=10%; SST=6%".
+export function parseItems(text) {
+  return String(text || '').split(/[;\n]/).map((x) => x.trim()).filter(Boolean).map((x) => {
+    const m = x.match(/^(.*?)=\s*(-?[\d.,]+)\s*@\s*(.+)$/);
+    if (!m) fail(`item "${x}" should look like "Pasta=24.90@Ali" or "Pizza=30@Ali+Me"`);
+    return { name: m[1].trim(), amount: m[2], who: m[3].split(/[+,&]/).map((w) => w.trim()).filter(Boolean) };
+  });
+}
+
+export function parseExtras(text) {
+  return String(text || '').split(/[;\n]/).map((x) => x.trim()).filter(Boolean).map((x) => {
+    const m = x.match(/^(.*?)=\s*(-?[\d.,]+)\s*(%?)$/);
+    if (!m) fail(`extra "${x}" should look like "Service charge=10%" or "Tip=5"`);
+    return m[3] ? { name: m[1].trim(), percent: m[2] } : { name: m[1].trim(), amount: m[2] };
+  });
+}
+
+function accountAmount(s, a, amount, ccy) {
+  if (a.currency === ccy) return round2(amount);
+  const v = convert(amount, ccy, a.currency, s.prices);
+  if (v == null) fail(`no exchange rate for ${ccy}->${a.currency}`);
+  return round2(v);
+}
+
+function voidTxnIds(s, refs) {
+  for (const r of refs || []) {
+    const t = (s.txns[r.account] || []).find((x) => x.id === r.id);
+    if (t) t.voided = true;
+  }
 }
 
 // ---------- operations ----------
@@ -462,10 +657,96 @@ export function applyOp(s, o) {
       }
       return s;
     }
+    case 'addPerson': {
+      const name = cleanText(o.name, 60);
+      if (!name) fail('name is required');
+      if (isMe(name)) fail('"Me" is reserved for your own share');
+      if (s.splits.people.some((p) => p.id === o.id)) return s;
+      if (s.splits.people.some((p) => sameName(p.name, name))) fail(`"${name}" already exists`);
+      s.splits.people.push({ id: o.id, name, last_reminded: null });
+      return s;
+    }
+    case 'addBill': {
+      if (s.splits.bills.some((b) => b.id === o.id)) return s;
+      const title = cleanText(o.title, 80);
+      if (!title) fail('give the bill a name, e.g. "Dinner at Nando\'s"');
+      const currency = checkCurrency(o.currency);
+      const date = checkDate(o.date || today());
+      const rawItems = typeof o.items === 'string' ? parseItems(o.items) : o.items || [];
+      if (!rawItems.length) fail('add at least one item');
+      let n = 0;
+      const items = rawItems.map((it, i) => {
+        const who = [...new Set((Array.isArray(it.who) ? it.who : String(it.who || '').split(/[+,&]/)).map((w) => String(w).trim()).filter(Boolean))];
+        if (!who.length) fail(`item ${i + 1} (${it.name || 'no name'}) is not assigned to anyone`);
+        return {
+          name: cleanText(it.name, 80) || `Item ${i + 1}`,
+          amount: round2(checkNumber(it.amount, `amount of ${it.name || `item ${i + 1}`}`, { nonZero: true })),
+          who: who.map((w) => personFor(s, w, `${o.id}-p${n++}`)),
+        };
+      });
+      const rawExtras = typeof o.extras === 'string' ? parseExtras(o.extras) : o.extras || [];
+      const extras = rawExtras.filter((x) => x && (x.amount !== '' && x.amount != null || x.percent !== '' && x.percent != null)).map((x) => {
+        const name = cleanText(x.name, 60) || 'Extra';
+        return x.percent != null && x.percent !== '' ? { name, percent: checkNumber(x.percent, `${name} %`) } : { name, amount: round2(checkNumber(x.amount, name)) };
+      });
+      const calc = splitBill({ items, extras });
+      if (calc.subtotal <= 0) fail('the items must add up to more than 0');
+      const bill = {
+        id: o.id, date, title, currency, items, extras: calc.extras, subtotal: calc.subtotal, total: calc.total,
+        shares: calc.shares.map(({ lines, ...x }) => ({ ...x, lines })), note: cleanText(o.note), txns: [], created,
+      };
+      if (o.account) {
+        const a = findAccount(s, o.account);
+        const mine = calc.shares.find((x) => x.who === ME)?.total || 0;
+        const lent = round2(calc.total - mine);
+        if (mine) { const t = { id: `${o.id}-me`, date, amount: -accountAmount(s, a, mine, currency), type: cleanText(o.type || 'food', 40).toLowerCase(), note: `${title} (my share)`, bill: o.id, created }; pushTxn(s, a.id, t); bill.txns.push({ account: a.id, id: t.id }); }
+        if (lent) { const t = { id: `${o.id}-lent`, date, amount: -accountAmount(s, a, lent, currency), type: 'lent', note: `${title} (paid for others)`, bill: o.id, created }; pushTxn(s, a.id, t); bill.txns.push({ account: a.id, id: t.id }); }
+      }
+      s.splits.bills.push(bill);
+      return s;
+    }
+    case 'addOwed': {
+      // Money someone owed you before these records started (or from anything that isn't a bill).
+      if (s.splits.owed.some((x) => x.id === o.id)) return s;
+      const person = personFor(s, o.person, `${o.id}-p`);
+      if (person === ME) fail('pick who owes you');
+      s.splits.owed.push({ id: o.id, person, date: checkDate(o.date || today()), amount: round2(checkNumber(o.amount, 'amount', { positive: true })), currency: checkCurrency(o.currency), note: cleanText(o.note), created });
+      return s;
+    }
+    case 'addPayment': {
+      if (s.splits.payments.some((x) => x.id === o.id)) return s;
+      const p = findPerson(s, o.person);
+      const pay = { id: o.id, person: p.id, date: checkDate(o.date || today()), amount: round2(checkNumber(o.amount, 'amount', { positive: true })), currency: checkCurrency(o.currency), note: cleanText(o.note), txns: [], created };
+      if (o.account) {
+        const a = findAccount(s, o.account);
+        const t = { id: `${o.id}-in`, date: pay.date, amount: accountAmount(s, a, pay.amount, pay.currency), type: 'repaid', note: `${p.name} paid me back${pay.note ? ` (${pay.note})` : ''}`, payment: o.id, created };
+        pushTxn(s, a.id, t);
+        pay.txns.push({ account: a.id, id: t.id });
+      }
+      s.splits.payments.push(pay);
+      return s;
+    }
+    case 'voidSplit': {
+      // kind: bill | owed | payment. Also voids the bank transactions it created.
+      const list = { bill: s.splits.bills, owed: s.splits.owed, payment: s.splits.payments }[o.kind];
+      if (!list) fail('kind must be bill, owed or payment');
+      const x = list.find((y) => y.id === o.ref);
+      if (!x) fail(`no ${o.kind} ${o.ref}`);
+      x.voided = true;
+      voidTxnIds(s, x.txns);
+      return s;
+    }
+    case 'markReminded': {
+      const p = findPerson(s, o.person);
+      p.last_reminded = checkDate(o.date || today());
+      return s;
+    }
     default:
       fail(`unknown operation "${o.op}"`);
   }
 }
+
+const personRefName = (s, ref) => s.splits?.people.find((p) => p.id === ref || sameName(p.name, String(ref)))?.name || ref;
 
 export function describeOp(o, s = null) {
   // With state given, account/holding ids are shown as names.
@@ -487,6 +768,12 @@ export function describeOp(o, s = null) {
     case 'addHolding': return `Add holding ${o.symbol || o.name}`;
     case 'updateHolding': return `Update holding ${o.holding}`;
     case 'sellHolding': return `Sell ${o.units} ${o.holding}`;
+    case 'addPerson': return `Add person ${o.name}`;
+    case 'addBill': return `Split bill ${o.title}${o.currency ? ` (${o.currency})` : ''}`;
+    case 'addOwed': return `${o.person} owes ${o.amount} ${o.currency || ''} from before`.trim();
+    case 'addPayment': return `${s ? personRefName(s, o.person) : o.person} paid back ${o.amount} ${o.currency || ''}`.trim();
+    case 'voidSplit': return `Remove ${o.kind} ${o.ref}`;
+    case 'markReminded': return `Reminded ${s ? personRefName(s, o.person) : o.person}`;
     default: return o.op;
   }
 }

@@ -142,6 +142,7 @@ function render() {
   if (view.tab === 'dashboard') renderDashboard(main);
   else if (view.tab === 'accounts') view.account ? renderAccount(main) : renderAccounts(main);
   else if (view.tab === 'investments') renderInvestments(main);
+  else if (view.tab === 'owed') renderOwed(main);
   else renderSettings(main);
 }
 
@@ -161,6 +162,7 @@ function renderDashboard(main) {
 
   main.innerHTML = `
     ${due.length ? `<section class="card banner"><b>Monthly savings check:</b> ${due.map((a) => `<button class="link" data-action="setBalance" data-id="${a.id}">${esc(a.name)}</button>`).join(', ')} ${due.length === 1 ? 'has' : 'have'} not been checked for 30+ days.</section>` : ''}
+    ${owedBanner()}
     ${pensionDue.length ? `<section class="card banner"><b>Monthly pension update:</b> enter the current value of ${pensionDue.map((a) => `<button class="link" data-action="setBalance" data-id="${a.id}">${esc(a.name)}</button>`).join(', ')}.</section>` : ''}
     ${cur.missingFx.length ? `<section class="card banner warn">No exchange rate yet for ${cur.missingFx.join(', ')}, so those balances are left out of totals. Run the "Daily prices" Action once to fetch rates.</section>` : ''}
     <section class="tiles">
@@ -315,6 +317,254 @@ function renderSettings(main) {
   });
 }
 
+// ---------- money owed (bill splitting) ----------
+
+const fmtDate = (d) => (d ? new Date(`${d}T00:00:00`).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: d.slice(0, 4) === core.today().slice(0, 4) ? undefined : 'numeric' }) : '');
+const daysAgo = (d) => Math.round((Date.parse(core.today()) - Date.parse(d)) / 86400000);
+const agoText = (d) => { const n = daysAgo(d); return n <= 0 ? 'today' : n === 1 ? 'yesterday' : `${n} days ago`; };
+
+function owedLine(c) {
+  return c.outstanding > 0 ? `owes you <b>${money(c.outstanding, c.currency)}</b>` : `you owe them <b>${money(-c.outstanding, c.currency)}</b>`;
+}
+
+function owedBanner() {
+  const due = core.owedDue(state);
+  if (!due.length) return '';
+  return `<section class="card banner"><b>Time to chase money owed:</b> ${due.map((r) => {
+    const c = r.outstanding.filter((x) => x.outstanding > 0);
+    return `<button class="link" data-action="remind" data-id="${r.person.id}">${esc(r.person.name)}</button> (${c.map((x) => money(x.outstanding, x.currency)).join(' + ')}, since ${fmtDate(c.map((x) => x.oldest).sort()[0])})`;
+  }).join(', ')}.</section>`;
+}
+
+function renderOwed(main) {
+  const rows = core.owedSummary(state);
+  const open = rows.filter((r) => r.outstanding.length);
+  const settled = rows.filter((r) => !r.outstanding.length);
+  const totals = {};
+  for (const r of open) for (const c of r.outstanding) if (c.outstanding > 0) totals[c.currency] = core.round2((totals[c.currency] || 0) + c.outstanding);
+  const bills = state.splits.bills.filter((b) => !b.voided).sort((a, b) => b.date.localeCompare(a.date) || (b.created || '').localeCompare(a.created || ''));
+  const pname = (id) => esc(core.personName(state, id));
+
+  const personCard = (r) => `
+    <div class="card person">
+      <div class="row between"><span class="name">${esc(r.person.name)}</span>
+        <span class="row">${r.outstanding.some((x) => x.outstanding > 0) ? `<button class="primary" data-action="remind" data-id="${r.person.id}">Remind</button>` : ''}<button data-action="addPayment" data-id="${r.person.id}">Paid back</button></span></div>
+      ${r.outstanding.map((c) => `<div>${owedLine(c)}${c.oldest && c.outstanding > 0 ? ` <span class="muted small">· oldest ${fmtDate(c.oldest)} (${agoText(c.oldest)})</span>` : ''}</div>`).join('')}
+      <div class="muted small">${r.person.last_reminded ? `Last reminded ${fmtDate(r.person.last_reminded)}` : 'Not reminded yet'}</div>
+      ${personDetails(r)}
+    </div>`;
+
+  main.innerHTML = `
+    <div class="row between"><h2>Money owed</h2><div class="row wrap0"><button class="primary" data-action="splitBill">Split a bill</button><button data-action="addOwed">Add earlier debt</button></div></div>
+    ${owedBanner()}
+    <section class="tiles">${Object.keys(totals).length ? Object.entries(totals).map(([c, v]) => `<div class="tile sel"><div class="label">Owed to you · ${c}</div><div class="hero">${money(v, c)}</div></div>`).join('') : '<div class="tile"><div class="label">Owed to you</div><div class="hero">Nothing</div><div class="sub">Everyone is settled up.</div></div>'}</section>
+    ${open.length ? `<h3>Outstanding</h3><section class="acct-list">${open.map(personCard).join('')}</section>` : ''}
+    ${!rows.length ? '<section class="card empty"><p>Paid for a group? Use <b>Split a bill</b> to itemise it and see who owes what. Use <b>Add earlier debt</b> for money people owed you before you started using this.</p></section>' : ''}
+    ${settled.length ? `<details><summary>Settled up (${settled.length})</summary><section class="acct-list">${settled.map(personCard).join('')}</section></details>` : ''}
+    ${bills.length ? `<h3>Bills</h3><section class="card">${bills.map((b) => `
+      <details class="bill"><summary><span class="date">${fmtDate(b.date)}</span> <b>${esc(b.title)}</b> <span class="num">${money(b.total, b.currency)}</span>
+        <span class="muted small">· ${b.shares.filter((x) => x.who !== core.ME).map((x) => pname(x.who)).join(', ')}</span></summary>
+        <table class="txns"><thead><tr><th>Item</th><th>Who</th><th class="num">Amount</th></tr></thead><tbody>
+          ${b.items.map((it) => `<tr><td>${esc(it.name)}</td><td>${it.who.map(pname).join(', ')}</td><td class="num">${money(it.amount, b.currency)}</td></tr>`).join('')}
+          <tr><td colspan="2" class="muted">Subtotal</td><td class="num">${money(b.subtotal, b.currency)}</td></tr>
+          ${b.extras.map((x) => `<tr><td colspan="2" class="muted">${esc(x.name)}${x.percent != null ? ` (${x.percent}%)` : ''}</td><td class="num">${money(x.amount, b.currency)}</td></tr>`).join('')}
+          <tr><td colspan="2"><b>Total</b></td><td class="num"><b>${money(b.total, b.currency)}</b></td></tr>
+        </tbody></table>
+        <h4>Each person's share</h4>
+        <table class="txns"><tbody>${b.shares.map((x) => `<tr><td>${pname(x.who)}</td><td class="muted small">items ${money(x.items, b.currency)} + extras ${money(x.extras, b.currency)}</td><td class="num">${money(x.total, b.currency)}</td></tr>`).join('')}</tbody></table>
+        ${b.txns?.length ? `<p class="muted small">Paid from ${esc(accountName(b.txns[0].account))}: your share as spending, the rest as "lent".</p>` : ''}
+        <div class="row end"><button data-action="editBill" data-id="${b.id}">Edit</button><button class="danger" data-action="voidBill" data-id="${b.id}">Remove</button></div>
+      </details>`).join('')}</section>` : ''}
+    <p class="muted small">Service charge, tax and other extras are shared in proportion to what each person had. Payments are matched to the oldest debt first. Reminders show on the Overview when money has been owed for ${core.OWED_REMIND_DAYS}+ days, and again every ${core.OWED_REMIND_EVERY_DAYS} days until it is paid.</p>`;
+}
+
+function personDetails(r) {
+  const all = Object.values(r.byCcy);
+  if (!all.length) return '';
+  const rowsD = all.flatMap((c) => c.items.map((d) => ({ ...d, c: c.currency }))).sort((a, b) => b.date.localeCompare(a.date));
+  const rowsP = all.flatMap((c) => c.payments.map((p) => ({ ...p, c: c.currency }))).sort((a, b) => b.date.localeCompare(a.date));
+  return `<details><summary class="small">History</summary><table class="txns"><tbody>
+    ${rowsD.map((d) => `<tr><td class="date">${fmtDate(d.date)}</td><td>${esc(d.label)}<div class="muted small">${d.kind === 'owed' ? 'earlier debt' : 'bill'}${d.remaining <= 0.004 ? ' · paid' : d.remaining < d.amount ? ` · ${money(d.remaining, d.c)} left` : ''}</div></td><td class="num">${money(d.amount, d.c)}</td>
+      <td class="act">${d.kind === 'owed' ? `<button class="icon" title="Remove" aria-label="Remove earlier debt" data-action="voidOwed" data-id="${d.ref}">✕</button>` : ''}</td></tr>`).join('')}
+    ${rowsP.map((p) => `<tr><td class="date">${fmtDate(p.date)}</td><td>Paid you back${p.note ? ` · ${esc(p.note)}` : ''}</td><td class="num pos">${money(-p.amount, p.c)}</td>
+      <td class="act"><button class="icon" title="Remove" aria-label="Remove payment" data-action="voidPayment" data-id="${p.id}">✕</button></td></tr>`).join('')}
+  </tbody></table></details>`;
+}
+
+// The split-a-bill form. Kept in a model so rows can be added and removed without losing input.
+function openBillForm(existing = null) {
+  const people = state.splits.people;
+  const accts = accountOptions();
+  const m = existing ? {
+    title: existing.title, date: existing.date, currency: existing.currency, note: existing.note || '',
+    account: existing.txns?.[0]?.account || '', type: (existing.txns || []).map((r) => (state.txns[r.account] || []).find((t) => t.id === r.id)).find((t) => t && t.type !== 'lent')?.type || 'food',
+    on: [...new Set(existing.items.flatMap((it) => it.who).filter((w) => w !== core.ME))],
+    items: existing.items.map((it) => ({ name: it.name, amount: String(it.amount), who: [...it.who] })),
+    extras: existing.extras.map((x) => (x.percent != null ? { name: x.name, value: String(x.percent), unit: '%' } : { name: x.name, value: String(x.amount), unit: 'amt' })),
+  } : {
+    title: '', date: core.today(), currency: state.accounts.find((a) => a.id === accts[0]?.[0])?.currency || settings.ccy, note: '',
+    account: accts[0]?.[0] || '', type: 'food', on: [],
+    items: [{ name: '', amount: '', who: [] }],
+    extras: [{ name: 'Service charge', value: '', unit: '%' }, { name: 'Tax', value: '', unit: '%' }],
+  };
+  const label = (k) => (k === core.ME ? 'Me' : people.find((p) => p.id === k)?.name || k);
+  const dlg = $('#dialog');
+
+  const build = () => {
+    const opts = { items: m.items.map((it) => ({ name: it.name, amount: it.amount, who: it.who })), extras: m.extras.map((x) => (x.unit === '%' ? { name: x.name, percent: x.value } : { name: x.name, amount: x.value })) };
+    const items = opts.items.filter((it) => it.amount !== '' && Number(it.amount) && it.who.length).map((it) => ({ ...it, amount: Number(it.amount) }));
+    const extras = opts.extras.filter((x) => (x.percent ?? x.amount) !== '' && !isNaN(Number(x.percent ?? x.amount))).map((x) => (x.percent != null ? { name: x.name, percent: Number(x.percent) } : { name: x.name, amount: Number(x.amount) }));
+    return items.length ? core.splitBill({ items, extras }) : null;
+  };
+
+  const summary = () => {
+    const c = build();
+    const el = dlg.querySelector('.bill-summary');
+    if (!el) return;
+    if (!c) { el.innerHTML = '<p class="muted small">Add items and tap who had each one to see the split.</p>'; return; }
+    el.innerHTML = `<table class="txns"><tbody>
+      <tr><td class="muted">Subtotal</td><td class="num">${money(c.subtotal, m.currency || 'USD')}</td></tr>
+      ${c.extras.map((x) => `<tr><td class="muted">${esc(x.name)}${x.percent != null ? ` ${x.percent}%` : ''}</td><td class="num">${money(x.amount, m.currency || 'USD')}</td></tr>`).join('')}
+      <tr><td><b>Total</b> <span class="muted small">check this matches the receipt</span></td><td class="num"><b>${money(c.total, m.currency || 'USD')}</b></td></tr>
+      ${c.shares.map((x) => `<tr><td>${esc(label(x.who))}</td><td class="num">${money(x.total, m.currency || 'USD')}</td></tr>`).join('')}
+    </tbody></table>`;
+  };
+
+  const chip = (k, on, attrs) => `<button type="button" class="chip ${on ? 'on' : ''}" ${attrs} aria-pressed="${on}">${esc(label(k))}</button>`;
+
+  const draw = () => {
+    const onBill = [core.ME, ...m.on];
+    dlg.innerHTML = `<form class="form bill-form">
+      <h2>${existing ? 'Edit bill' : 'Split a bill'}</h2>
+      <label>What was it<input name="title" value="${esc(m.title)}" required placeholder="e.g. Dinner at Madam Kwan's" autocomplete="off"></label>
+      <div class="row two"><label>Date<input name="date" type="date" value="${esc(m.date)}"></label><label>Currency<input name="currency" value="${esc(m.currency)}" list="bill-ccy" autocomplete="off"><datalist id="bill-ccy">${['MYR', 'GBP', 'USD', 'EUR', 'SGD'].map((c) => `<option value="${c}">`).join('')}</datalist></label></div>
+      <label>Paid from<select name="account"><option value="">Don't record a payment</option>${accts.map(([v, l]) => `<option value="${esc(v)}" ${v === m.account ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select><span class="hint">Your share is recorded as spending, the rest as "lent" (not counted as your spending).</span></label>
+      <label ${m.account ? '' : 'hidden'}>Type for your share<input name="type" value="${esc(m.type)}" list="bill-types" autocomplete="off"><datalist id="bill-types">${(knownTypes().length ? knownTypes() : ['food', 'drinks', 'groceries', 'transport']).map((t) => `<option value="${esc(t)}">`).join('')}</datalist></label>
+      <div class="field"><div class="flabel">Who was there</div>
+        <div class="chips">${chip(core.ME, true, 'disabled')}${people.map((p) => chip(p.id, m.on.includes(p.id), `data-b="on" data-k="${esc(p.id)}"`)).join('')}${m.on.filter((k) => !people.some((p) => p.id === k)).map((k) => chip(k, true, `data-b="on" data-k="${esc(k)}"`)).join('')}</div>
+        <div class="row"><input class="grow" name="newperson" placeholder="Add someone new" autocomplete="off"><button type="button" data-b="addperson">Add</button></div></div>
+      <div class="field"><div class="flabel">Items <span class="hint">tap who had each one; tap several to share it equally</span></div>
+        ${m.items.map((it, i) => `<div class="item-row">
+          <div class="row"><input class="grow" data-i="${i}" data-f="name" value="${esc(it.name)}" placeholder="Item" autocomplete="off"><input class="amt" data-i="${i}" data-f="amount" type="number" step="any" inputmode="decimal" value="${esc(it.amount)}" placeholder="0.00"><button type="button" class="icon" data-b="delitem" data-i="${i}" aria-label="Remove item">✕</button></div>
+          <div class="chips">${onBill.map((k) => chip(k, it.who.includes(k), `data-b="who" data-i="${i}" data-k="${esc(k)}"`)).join('')}${onBill.length > 2 ? `<button type="button" class="chip ghost" data-b="all" data-i="${i}">Everyone</button>` : ''}</div>
+        </div>`).join('')}
+        <button type="button" data-b="additem">+ Add item</button></div>
+      <div class="field"><div class="flabel">Service charge, tax, tip, discount <span class="hint">shared by what each person had; % is of the running total. Use a minus for a discount.</span></div>
+        ${m.extras.map((x, i) => `<div class="row"><input class="grow" data-x="${i}" data-f="name" value="${esc(x.name)}" placeholder="e.g. SST" autocomplete="off"><input class="amt" data-x="${i}" data-f="value" type="number" step="any" inputmode="decimal" value="${esc(x.value)}" placeholder="0"><select data-x="${i}" data-f="unit"><option value="%" ${x.unit === '%' ? 'selected' : ''}>%</option><option value="amt" ${x.unit !== '%' ? 'selected' : ''}>amount</option></select><button type="button" class="icon" data-b="delextra" data-i="${i}" aria-label="Remove">✕</button></div>`).join('')}
+        <button type="button" data-b="addextra">+ Add extra</button></div>
+      <div class="bill-summary"></div>
+      <label>Note<input name="note" value="${esc(m.note)}" autocomplete="off"></label>
+      <p class="error" hidden></p>
+      <div class="row end"><button type="button" data-close>Cancel</button><button class="primary" type="submit">${existing ? 'Save changes' : 'Save bill'}</button></div>
+    </form>`;
+    summary();
+  };
+
+  dlg.oninput = (e) => {
+    const t = e.target;
+    if (t.dataset.i != null && t.dataset.f) m.items[t.dataset.i][t.dataset.f] = t.value;
+    else if (t.dataset.x != null) m.extras[t.dataset.x][t.dataset.f] = t.value;
+    else if (['title', 'date', 'currency', 'note', 'type'].includes(t.name)) m[t.name] = t.name === 'currency' ? t.value.toUpperCase() : t.value;
+    else if (t.name === 'account') {
+      m.account = t.value;
+      const a = state.accounts.find((x) => x.id === t.value);
+      if (a) m.currency = a.currency;
+      draw(); return;
+    }
+    summary();
+  };
+  dlg.onchange = dlg.oninput;
+  dlg.onclick = (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    if (b.hasAttribute('data-close')) { dlg.close(); return; }
+    const i = Number(b.dataset.i);
+    switch (b.dataset.b) {
+      case 'on': {
+        const k = b.dataset.k;
+        if (m.on.includes(k)) { m.on = m.on.filter((x) => x !== k); m.items.forEach((it) => { it.who = it.who.filter((w) => w !== k); }); } else m.on.push(k);
+        break;
+      }
+      case 'addperson': {
+        const inp = dlg.querySelector('[name=newperson]');
+        const name = inp.value.trim();
+        if (!name) return;
+        const hit = people.find((p) => p.name.toLowerCase() === name.toLowerCase());
+        const k = hit ? hit.id : name;
+        if (/^(me|i|myself)$/i.test(name)) return;
+        if (!m.on.includes(k)) m.on.push(k);
+        break;
+      }
+      case 'who': { const it = m.items[i]; const k = b.dataset.k; it.who = it.who.includes(k) ? it.who.filter((w) => w !== k) : [...it.who, k]; break; }
+      case 'all': m.items[i].who = [core.ME, ...m.on]; break;
+      case 'additem': m.items.push({ name: '', amount: '', who: [] }); break;
+      case 'delitem': m.items.splice(i, 1); if (!m.items.length) m.items.push({ name: '', amount: '', who: [] }); break;
+      case 'addextra': m.extras.push({ name: '', value: '', unit: 'amt' }); break;
+      case 'delextra': m.extras.splice(i, 1); break;
+      default: return;
+    }
+    draw();
+    if (b.dataset.b === 'additem') dlg.querySelector(`[data-i="${m.items.length - 1}"][data-f=name]`)?.focus();
+    if (b.dataset.b === 'addperson') dlg.querySelector('[name=newperson]')?.focus();
+  };
+  dlg.onsubmit = (e) => {
+    e.preventDefault();
+    const err = dlg.querySelector('.error');
+    try {
+      const items = m.items.filter((it) => it.name.trim() || it.amount !== '');
+      items.forEach((it, n) => { if (!it.who.length) throw new Error(`Tap who had "${it.name || `item ${n + 1}`}"`); });
+      const fields = {
+        title: m.title, date: m.date, currency: m.currency, note: m.note, account: m.account || undefined, type: m.type,
+        items: items.map((it) => ({ name: it.name, amount: it.amount, who: it.who })),
+        extras: m.extras.filter((x) => x.value !== '').map((x) => (x.unit === '%' ? { name: x.name, percent: x.value } : { name: x.name, amount: x.value })),
+      };
+      if (existing) {
+        const v = core.makeOp('voidSplit', { kind: 'bill', ref: existing.id });
+        const add = core.makeOp('addBill', fields);
+        const test = core.cloneState(state);
+        core.applyOp(test, v); core.applyOp(test, add);
+        act(v); act(add);
+      } else act(core.makeOp('addBill', fields));
+      dlg.close();
+      toast('Bill saved');
+    } catch (ex) { err.textContent = ex.message; err.hidden = false; }
+  };
+  dlg.onclose = () => { dlg.oninput = dlg.onchange = dlg.onclick = dlg.onsubmit = dlg.onclose = null; };
+  draw();
+  dlg.showModal();
+  dlg.querySelector('[name=title]').focus();
+}
+
+function openReminder(personId) {
+  const p = core.findPerson(state, personId);
+  const text = core.reminderText(state, personId);
+  const dlg = $('#dialog');
+  dlg.innerHTML = `<div class="form">
+    <h2>Remind ${esc(p.name)}</h2>
+    <textarea rows="12" class="reminder">${esc(text)}</textarea>
+    <p class="muted small">Edit if you like, then send it. Sending or copying marks ${esc(p.name)} as reminded, so the Overview stops nagging for ${core.OWED_REMIND_EVERY_DAYS} days.</p>
+    <div class="row end wrap0">
+      <button type="button" data-r="close">Close</button>
+      <button type="button" data-r="copy">Copy</button>
+      <button type="button" data-r="wa">WhatsApp</button>
+      ${navigator.share ? '<button type="button" class="primary" data-r="share">Share…</button>' : ''}
+    </div></div>`;
+  const done = () => { act(core.makeOp('markReminded', { person: p.id, date: core.today() })); dlg.close(); };
+  dlg.onclick = async (e) => {
+    const b = e.target.closest('[data-r]');
+    if (!b) return;
+    const msg = dlg.querySelector('textarea').value;
+    try {
+      if (b.dataset.r === 'close') dlg.close();
+      if (b.dataset.r === 'copy') { await navigator.clipboard.writeText(msg); toast('Copied'); done(); }
+      if (b.dataset.r === 'wa') { window.open(`https://wa.me/?text=${encodeURIComponent(msg)}`, '_blank', 'noopener'); done(); }
+      if (b.dataset.r === 'share') { await navigator.share({ text: msg }); done(); }
+    } catch (ex) { if (ex.name !== 'AbortError') toast(ex.message, true); }
+  };
+  dlg.onclose = () => { dlg.onclick = dlg.onclose = null; };
+  dlg.showModal();
+}
+
 // ---------- charts ----------
 
 function palette() {
@@ -372,7 +622,8 @@ function barChart(id, labels, sets, ccy, legend, horizontal = false) {
 // ---------- forms ----------
 
 const accountOptions = (filter = () => true) => state.accounts.filter((a) => !a.archived && filter(a)).map((a) => [a.id, `${a.name} (${a.currency})`]);
-const knownTypes = () => [...new Set(Object.values(state.txns).flat().map((t) => t.type).filter((t) => !['transfer', 'opening', 'adjustment', 'investment'].includes(t)))].sort();
+const knownTypes = () => [...new Set(Object.values(state.txns).flat().map((t) => t.type).filter((t) => !core.FLOW_EXCLUDE.has(t)))].sort();
+const personOptions = () => state.splits.people.map((p) => [p.id, p.name]);
 
 function openForm(title, fields, onSubmit, submitLabel = 'Save') {
   const dlg = $('#dialog');
@@ -401,6 +652,35 @@ function openForm(title, fields, onSubmit, submitLabel = 'Save') {
 }
 
 const forms = {
+  splitBill() { openBillForm(); },
+  editBill(id) { openBillForm(state.splits.bills.find((b) => b.id === id)); },
+  voidBill(id) {
+    const b = state.splits.bills.find((x) => x.id === id);
+    if (confirm(`Remove "${b.title}"? What people owe for it is removed${b.txns?.length ? ', and so are the payments it recorded on your account' : ''}.`)) act(core.makeOp('voidSplit', { kind: 'bill', ref: id }));
+  },
+  voidOwed(id) { if (confirm('Remove this earlier debt?')) act(core.makeOp('voidSplit', { kind: 'owed', ref: id })); },
+  voidPayment(id) { if (confirm('Remove this payment?')) act(core.makeOp('voidSplit', { kind: 'payment', ref: id })); },
+  remind(id) { openReminder(id); },
+  addOwed() {
+    openForm('Add earlier debt', [
+      { name: 'person', label: 'Who owes you', required: true, list: state.splits.people.map((p) => p.name), placeholder: 'Name' },
+      { name: 'amount', label: 'Amount they owe', type: 'number', required: true },
+      { name: 'currency', label: 'Currency', required: true, value: settings.ccy, list: ['MYR', 'GBP', 'USD', 'EUR', 'SGD'] },
+      { name: 'note', label: 'What for', placeholder: 'e.g. Concert tickets' },
+      { name: 'date', label: 'Since', type: 'date', value: core.today(), hint: 'When they started owing it. Used to order reminders and match payments.' },
+    ], (v) => act(core.makeOp('addOwed', v)), 'Add');
+  },
+  addPayment(id) {
+    const r = core.owedSummary(state).find((x) => x.person.id === id);
+    const open = r?.outstanding.find((x) => x.outstanding > 0);
+    openForm(`${core.personName(state, id)} paid you back`, [
+      { name: 'amount', label: 'Amount', type: 'number', required: true, value: open ? open.outstanding : '' },
+      { name: 'currency', label: 'Currency', required: true, value: open?.currency || settings.ccy, list: ['MYR', 'GBP', 'USD', 'EUR', 'SGD'] },
+      { name: 'account', label: 'Paid into', type: 'select', options: [['', "Don't record on an account"], ...accountOptions()], value: '', hint: 'Recorded as "repaid", not income.' },
+      { name: 'note', label: 'Note' },
+      { name: 'date', label: 'Date', type: 'date', value: core.today() },
+    ], (v) => act(core.makeOp('addPayment', { person: id, ...v, account: v.account || undefined })), 'Save');
+  },
   addAccount() {
     openForm('New account', [
       { name: 'name', label: 'Name', required: true, placeholder: 'e.g. HSBC Current' },
